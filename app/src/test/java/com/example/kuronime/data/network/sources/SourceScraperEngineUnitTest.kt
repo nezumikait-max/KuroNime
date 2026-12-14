@@ -185,4 +185,46 @@ class SourceScraperEngineUnitTest {
         assertEquals("https://embed.example.com/e/12345", source?.url)
         assertEquals("Iframe Embed", source?.serverName)
     }
+
+    @Test
+    fun testResolveUrl_handlesRelativeRootAndQueryPaths() {
+        assertEquals(
+            "https://anitaku.pe/category/one-piece",
+            engine.resolveUrl("/category/one-piece", "https://anitaku.pe/search.html?keyword=one", "https://anitaku.pe")
+        )
+        assertEquals(
+            "https://hianime.to/watch/one-piece-100?ep=2",
+            engine.resolveUrl("?ep=2", "https://hianime.to/watch/one-piece-100?ep=1", "https://hianime.to")
+        )
+        assertEquals(
+            "https://cdn.example.com/hls/master.m3u8",
+            engine.resolveUrl("//cdn.example.com/hls/master.m3u8", "https://hianime.to/watch", "https://hianime.to")
+        )
+    }
+
+    @Test
+    fun testDetectCloudflareChallenge() {
+        val cfHtml = "<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing</body></html>"
+        assertTrue(engine.detectCloudflareChallenge(statusCode = 403, body = cfHtml))
+        assertFalse(engine.detectCloudflareChallenge(statusCode = 200, body = "<html><body>Normal Anime Page</body></html>"))
+    }
+
+    @Test
+    fun testWebViewStreamExtractorFiltersAndHeaders() {
+        assertTrue(WebViewStreamExtractor.isAdOrTrackerUrl("https://googleads.g.doubleclick.net/video.mp4"))
+        assertFalse(WebViewStreamExtractor.isPlayableMediaUrl("https://googleads.g.doubleclick.net/video.mp4"))
+        assertTrue(WebViewStreamExtractor.isPlayableMediaUrl("https://cdn.streamhost.net/hls/ep1/master.m3u8?token=abc"))
+        assertTrue(WebViewStreamExtractor.isSubtitleUrl("https://cdn.streamhost.net/subs/en.vtt"))
+        assertTrue(WebViewStreamExtractor.isSubtitleUrl("https://cdn.streamhost.net/subs/english.srt"))
+
+        val headers = WebViewStreamExtractor.buildCapturedHeaders(
+            requestHeaders = mapOf("referer" to "https://embed.host.net/e/123"),
+            fallbackHeaders = emptyMap(),
+            pageUrl = "https://embed.host.net/e/123",
+            userAgent = WebViewStreamExtractor.DEFAULT_USER_AGENT
+        )
+        assertEquals("https://embed.host.net/e/123", headers["Referer"])
+        assertEquals("https://embed.host.net", headers["Origin"])
+        assertEquals(WebViewStreamExtractor.DEFAULT_USER_AGENT, headers["User-Agent"])
+    }
 }

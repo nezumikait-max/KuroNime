@@ -7,7 +7,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -17,7 +19,10 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.example.kuronime.data.model.EpisodeInfo
 import com.example.kuronime.data.model.ProviderConfig
+import com.example.kuronime.data.model.SniffedStream
+import com.example.kuronime.data.model.SubtitleTrack
 import com.example.kuronime.data.model.WatchProgress
+import com.example.kuronime.data.network.sources.WebViewStreamExtractor
 import com.example.kuronime.data.repository.AnimeRepository
 import com.example.kuronime.data.repository.EpisodeRepository
 import com.example.kuronime.data.repository.ProviderRepository
@@ -57,87 +62,11 @@ class PlayerViewModel(
     )
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
-    val exoPlayer: ExoPlayer by lazy {
-        val headers = mutableMapOf(
-            "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        )
-        headers.putAll(customHeaders)
+    private val _exoPlayer = MutableStateFlow<ExoPlayer?>(null)
+    val exoPlayerFlow: StateFlow<ExoPlayer?> = _exoPlayer.asStateFlow()
 
-        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
-            .setDefaultRequestProperties(headers)
-
-        val mediaSourceFactory = DefaultMediaSourceFactory(application)
-            .setDataSourceFactory(httpDataSourceFactory)
-
-        ExoPlayer.Builder(application)
-            .setMediaSourceFactory(mediaSourceFactory)
-            .build()
-            .apply {
-                addListener(object : Player.Listener {
-                    override fun onPlaybackStateChanged(playbackState: Int) {
-                        when (playbackState) {
-                            Player.STATE_BUFFERING -> {
-                                _uiState.update { it.copy(isLoading = true, loadingMessage = "Buffering video...") }
-                            }
-                            Player.STATE_READY -> {
-                                _uiState.update { state ->
-                                    state.copy(
-                                        isLoading = false,
-                                        errorMessage = null,
-                                        durationMs = duration.coerceAtLeast(0L),
-                                        currentPositionMs = currentPosition.coerceAtLeast(0L)
-                                    )
-                                }
-                            }
-                            Player.STATE_ENDED -> {
-                                _uiState.update { it.copy(isLoading = false, isCompleted = true) }
-                                if (_uiState.value.autoPlayNextEpisode && _uiState.value.hasNextEpisode) {
-                                    playNextEpisode()
-                                }
-                            }
-                            Player.STATE_IDLE -> {
-                                // Idle state
-                            }
-                        }
-                    }
-
-                    override fun onIsLoadingChanged(isLoading: Boolean) {
-                        if (exoPlayer.playbackState == Player.STATE_BUFFERING) {
-                            _uiState.update { it.copy(isLoading = isLoading) }
-                        }
-                    }
-
-                    override fun onIsPlayingChanged(isPlaying: Boolean) {
-                        _uiState.update { it.copy(isPlaying = isPlaying) }
-                        if (isPlaying) {
-                            startTracking()
-                        } else {
-                            stopTracking()
-                        }
-                    }
-
-                    override fun onPlayerError(error: PlaybackException) {
-                        val readableMsg = when (error.errorCode) {
-                            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> "HTTP server error (${error.message ?: "403/404 Forbidden"})"
-                            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED -> "Network connection failed"
-                            PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE -> "Invalid stream format"
-                            PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED -> "Cleartext (http) traffic not permitted"
-                            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
-                            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED -> "Malformed stream content"
-                            else -> error.localizedMessage ?: "Playback error (${error.errorCodeName})"
-                        }
-                        _uiState.update {
-                            it.copy(
-                                isLoading = false,
-                                isPlaying = false,
-                                errorMessage = "Playback Error: $readableMsg"
-                            )
-                        }
-                    }
-                })
-            }
-    }
+    private val currentPlayer: ExoPlayer?
+        get() = _exoPlayer.value
 
     private var availableEpisodes: List<EpisodeInfo> = emptyList()
     private var trackingJob: Job? = null
@@ -163,12 +92,181 @@ class PlayerViewModel(
         }
     }
 
+    private fun createPlayerListener(player: ExoPlayer): Player.Listener = object : Player.Listener {
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            when (playbackState) {
+                Player.STATE_BUFFERING -> {
+                    _uiState.update { it.copy(isLoading = true, loadingMessage = "Buffering video...") }
+                }
+                Player.STATE_READY -> {
+                    _uiState.update { state ->
+                        state.copy(
+                            isLoading = false,
+                            errorMessage = null,
+                            durationMs = player.duration.coerceAtLeast(0L),
+                            currentPositionMs = player.currentPosition.coerceAtLeast(0L)
+                        )
+                    }
+                }
+                Player.STATE_ENDED -> {
+                    _uiState.update { it.copy(isLoading = false, isCompleted = true) }
+                    if (_uiState.value.autoPlayNextEpisode && _uiState.value.hasNextEpisode) {
+                        playNextEpisode()
+                    }
+                }
+                Player.STATE_IDLE -> {
+                    // Idle state
+                }
+            }
+        }
+
+        override fun onIsLoadingChanged(isLoading: Boolean) {
+            if (player.playbackState == Player.STATE_BUFFERING) {
+                _uiState.update { it.copy(isLoading = isLoading) }
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            _uiState.update { it.copy(isPlaying = isPlaying) }
+            if (isPlaying) {
+                startTracking()
+            } else {
+                stopTracking()
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val readableMsg = when (error.errorCode) {
+                PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> "HTTP server error (${error.message ?: "403/404 Forbidden"})"
+                PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED -> "Network connection failed"
+                PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE -> "Invalid stream format"
+                PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED -> "Cleartext (http) traffic not permitted"
+                PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+                PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED -> "Malformed stream content"
+                else -> error.localizedMessage ?: "Playback error (${error.errorCodeName})"
+            }
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    isPlaying = false,
+                    errorMessage = "Playback Error: $readableMsg"
+                )
+            }
+        }
+    }
+
+    private fun buildHttpDataSourceFactory(
+        sniffedStream: SniffedStream,
+        activeSourceBaseUrl: String?
+    ): DefaultHttpDataSource.Factory {
+        val capturedUserAgent = sniffedStream.getHeaderIgnoreCase("User-Agent")
+            ?: customHeaders.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+            ?: WebViewStreamExtractor.DEFAULT_USER_AGENT
+
+        val capturedReferer = sniffedStream.getHeaderIgnoreCase("Referer")
+            ?: customHeaders.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+            ?: activeSourceBaseUrl
+
+        val capturedOrigin = sniffedStream.getHeaderIgnoreCase("Origin")
+            ?: customHeaders.entries.firstOrNull { it.key.equals("Origin", ignoreCase = true) }?.value
+            ?: WebViewStreamExtractor.extractOriginFromUrl(capturedReferer)
+            ?: WebViewStreamExtractor.extractOriginFromUrl(activeSourceBaseUrl)
+
+        val requestProperties = linkedMapOf<String, String>()
+        if (!capturedReferer.isNullOrBlank()) {
+            requestProperties["Referer"] = capturedReferer
+        }
+        if (!capturedOrigin.isNullOrBlank()) {
+            requestProperties["Origin"] = capturedOrigin
+        }
+
+        // Preserve any additional captured headers (e.g. Cookie) without duplicating UA/Referer/Origin
+        sniffedStream.headers.forEach { (key, value) ->
+            if (value.isNotBlank() &&
+                !key.equals("User-Agent", ignoreCase = true) &&
+                !key.equals("Referer", ignoreCase = true) &&
+                !key.equals("Origin", ignoreCase = true)
+            ) {
+                requestProperties[key] = value
+            }
+        }
+
+        return DefaultHttpDataSource.Factory()
+            .setUserAgent(capturedUserAgent)
+            .setDefaultRequestProperties(requestProperties)
+            .setAllowCrossProtocolRedirects(true)
+    }
+
+    private fun buildSubtitleConfigurations(subtitles: List<SubtitleTrack>): List<MediaItem.SubtitleConfiguration> {
+        return subtitles
+            .filter { it.url.isNotBlank() }
+            .distinctBy { it.url.lowercase() }
+            .mapIndexed { index, track ->
+                val lowerUrl = track.url.lowercase()
+                val mimeType = when {
+                    lowerUrl.contains(".vtt") -> MimeTypes.TEXT_VTT
+                    lowerUrl.contains(".srt") -> MimeTypes.APPLICATION_SUBRIP
+                    lowerUrl.contains(".ass") || lowerUrl.contains(".ssa") -> MimeTypes.TEXT_SSA
+                    else -> MimeTypes.TEXT_VTT
+                }
+                MediaItem.SubtitleConfiguration.Builder(Uri.parse(track.url))
+                    .setMimeType(mimeType)
+                    .setLanguage(track.lang.ifBlank { "en" })
+                    .setLabel(track.label?.takeIf { it.isNotBlank() } ?: track.lang.ifBlank { "Subtitles ${index + 1}" })
+                    .setSelectionFlags(if (index == 0) C.SELECTION_FLAG_DEFAULT else 0)
+                    .build()
+            }
+    }
+
+    fun playSniffedStream(
+        sniffedStream: SniffedStream,
+        activeSourceBaseUrl: String? = _uiState.value.selectedProvider?.baseUrl,
+        resumePositionMs: Long = 0L
+    ) {
+        stopTracking()
+
+        val appContext = getApplication<Application>()
+        val httpDataSourceFactory = buildHttpDataSourceFactory(sniffedStream, activeSourceBaseUrl)
+        val mediaSourceFactory = DefaultMediaSourceFactory(appContext)
+            .setDataSourceFactory(httpDataSourceFactory)
+
+        val oldPlayer = _exoPlayer.value
+        val newPlayer = ExoPlayer.Builder(appContext)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .build()
+
+        newPlayer.addListener(createPlayerListener(newPlayer))
+        newPlayer.playbackParameters = PlaybackParameters(_uiState.value.playbackSpeed)
+
+        val subtitleConfigs = buildSubtitleConfigurations(sniffedStream.subtitles)
+        val mediaItemBuilder = MediaItem.Builder()
+            .setUri(Uri.parse(sniffedStream.streamUrl))
+            .setSubtitleConfigurations(subtitleConfigs)
+
+        if (sniffedStream.isM3u8 || sniffedStream.streamUrl.contains(".m3u8", ignoreCase = true)) {
+            mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+        }
+
+        val mediaItem = mediaItemBuilder.build()
+
+        _exoPlayer.value = newPlayer
+        oldPlayer?.release()
+
+        newPlayer.setMediaItem(mediaItem)
+        newPlayer.prepare()
+        if (resumePositionMs > 0L) {
+            newPlayer.seekTo(resumePositionMs)
+        }
+        newPlayer.playWhenReady = true
+    }
+
     private fun startTracking() {
         trackingJob?.cancel()
         trackingJob = viewModelScope.launch {
             while (isActive) {
-                val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-                val dur = exoPlayer.duration.coerceAtLeast(0L)
+                val player = currentPlayer ?: break
+                val pos = player.currentPosition.coerceAtLeast(0L)
+                val dur = player.duration.coerceAtLeast(0L)
                 val completed = dur > 0 && (pos >= dur * 0.95 || (dur - pos) <= 5000)
                 _uiState.update {
                     it.copy(
@@ -197,13 +295,16 @@ class PlayerViewModel(
                     isLoading = true,
                     loadingMessage = "Extracting video stream...",
                     errorMessage = null,
+                    isFallbackStream = false,
+                    fallbackBannerMessage = null,
                     episodeUrl = episodeUrl,
                     episodeNumber = episodeNumber,
                     episodeTitle = "Episode $episodeNumber"
                 )
             }
 
-            val selectedProvider = _uiState.value.selectedProvider ?: providerRepository.enabledProvidersFlow.firstOrNull()?.firstOrNull()
+            val selectedProvider = _uiState.value.selectedProvider
+                ?: providerRepository.enabledProvidersFlow.firstOrNull()?.firstOrNull()
 
             // Fetch episode list for next/previous navigation buttons
             val epListResult = episodeRepository.getEpisodesForAnime(
@@ -215,38 +316,44 @@ class PlayerViewModel(
                 val currentIndex = availableEpisodes.indexOfFirst { it.episodeNumber == episodeNumber }
                 val hasNext = if (currentIndex != -1) currentIndex < availableEpisodes.size - 1 else true
                 val hasPrev = if (currentIndex != -1) currentIndex > 0 else episodeNumber > 1
+                val epTitle = availableEpisodes.getOrNull(currentIndex)?.title ?: "Episode $episodeNumber"
+
                 _uiState.update {
                     it.copy(
+                        episodeTitle = epTitle,
                         hasNextEpisode = hasNext,
                         hasPreviousEpisode = hasPrev
                     )
                 }
-            } else {
-                _uiState.update {
-                    it.copy(
-                        hasNextEpisode = true,
-                        hasPreviousEpisode = episodeNumber > 1
-                    )
-                }
             }
 
-            // Fetch video stream source with strict 12s timeout
-            val sourceResult = withTimeoutOrNull(12_000L) {
-                episodeRepository.getVideoSource(selectedProvider, episodeUrl)
+            _uiState.update {
+                it.copy(
+                    loadingMessage = if (selectedProvider?.useWebViewSniffer == true) {
+                        "Sniffing stream from ${selectedProvider.name}..."
+                    } else {
+                        "Extracting stream from ${selectedProvider?.name ?: "source"}..."
+                    }
+                )
             }
 
-            if (sourceResult == null) {
+            // Allow enough time for fast Jsoup extraction + 15s WebView sniffer
+            val streamResult = withTimeoutOrNull(25_000L) {
+                episodeRepository.getSniffedStream(selectedProvider, episodeUrl)
+            }
+
+            if (streamResult == null) {
                 _uiState.update {
                     it.copy(
                         isLoading = false,
-                        errorMessage = "Stream extraction timed out after 12s. Please retry or try selecting a different provider."
+                        errorMessage = "Stream extraction timed out after 25s. Please retry or switch provider."
                     )
                 }
                 return@launch
             }
 
-            sourceResult.onSuccess { source ->
-                if (source.url.isBlank()) {
+            streamResult.onSuccess { sniffedStream ->
+                if (sniffedStream.streamUrl.isBlank()) {
                     _uiState.update {
                         it.copy(
                             isLoading = false,
@@ -256,51 +363,40 @@ class PlayerViewModel(
                     return@onSuccess
                 }
 
-                _uiState.update { it.copy(loadingMessage = "Loading player...") }
-
-                val mediaItem = MediaItem.fromUri(Uri.parse(source.url))
-                exoPlayer.setMediaItem(mediaItem)
-                exoPlayer.prepare()
-                exoPlayer.playWhenReady = true
+                _uiState.update { it.copy(loadingMessage = "Initializing player...") }
 
                 // Check Room watch progress for auto-resume
+                var resumePos = 0L
                 val savedProgress = animeRepository.getWatchProgressForAnime(animeId).firstOrNull()
                 if (savedProgress != null && savedProgress.episodeNumber == episodeNumber && savedProgress.playbackPositionMs > 0) {
-                    val resumePos = savedProgress.playbackPositionMs
-                    if (savedProgress.durationMs == 0L || resumePos < savedProgress.durationMs - 5000) {
-                        exoPlayer.seekTo(resumePos)
+                    val savedPos = savedProgress.playbackPositionMs
+                    if (savedProgress.durationMs == 0L || savedPos < savedProgress.durationMs - 5000) {
+                        resumePos = savedPos
                     }
                 }
 
-                val isFallback = source.isFallback || source.url.contains("test-streams.mux.dev")
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        currentVideoSource = source,
-                        isFallbackStream = isFallback,
-                        fallbackBannerMessage = if (isFallback) "Playing Fallback Stream (${selectedProvider?.name ?: "Provider"} unavailable)" else null
-                    )
-                }
-            }.onFailure { _ ->
-                val fallbackSource = com.example.kuronime.data.model.VideoSource(
-                    url = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
-                    quality = "720p (HLS)",
-                    isM3u8 = true,
-                    serverName = "Fallback Stream",
-                    isFallback = true
+                playSniffedStream(
+                    sniffedStream = sniffedStream,
+                    activeSourceBaseUrl = selectedProvider?.baseUrl,
+                    resumePositionMs = resumePos
                 )
-                val mediaItem = MediaItem.fromUri(Uri.parse(fallbackSource.url))
-                exoPlayer.setMediaItem(mediaItem)
-                exoPlayer.prepare()
-                exoPlayer.playWhenReady = true
 
                 _uiState.update {
                     it.copy(
                         isLoading = false,
-                        currentVideoSource = fallbackSource,
-                        isFallbackStream = true,
-                        fallbackBannerMessage = "Playing Fallback Stream (${selectedProvider?.name ?: "Provider"} unavailable)",
-                        errorMessage = null
+                        errorMessage = null,
+                        currentSniffedStream = sniffedStream,
+                        currentVideoSource = sniffedStream.toVideoSource(),
+                        isFallbackStream = false,
+                        fallbackBannerMessage = null
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        isPlaying = false,
+                        errorMessage = err.message ?: "Failed to resolve video stream from ${selectedProvider?.name ?: "provider"}."
                     )
                 }
             }
@@ -323,11 +419,12 @@ class PlayerViewModel(
     }
 
     fun togglePlayPause() {
-        if (exoPlayer.isPlaying) {
-            exoPlayer.pause()
+        val player = currentPlayer ?: return
+        if (player.isPlaying) {
+            player.pause()
             _uiState.update { it.copy(isPlaying = false) }
         } else {
-            exoPlayer.play()
+            player.play()
             _uiState.update { it.copy(isPlaying = true) }
         }
         saveWatchProgress()
@@ -335,18 +432,20 @@ class PlayerViewModel(
     }
 
     fun seekTo(positionMs: Long) {
-        val dur = exoPlayer.duration.coerceAtLeast(0L)
+        val player = currentPlayer ?: return
+        val dur = player.duration.coerceAtLeast(0L)
         val target = positionMs.coerceIn(0L, if (dur > 0) dur else Long.MAX_VALUE)
-        exoPlayer.seekTo(target)
+        player.seekTo(target)
         _uiState.update { it.copy(currentPositionMs = target) }
         saveWatchProgress()
         resetAutoHideTimer()
     }
 
     fun rewind10s() {
-        val current = exoPlayer.currentPosition.coerceAtLeast(0L)
+        val player = currentPlayer ?: return
+        val current = player.currentPosition.coerceAtLeast(0L)
         val target = (current - 10000L).coerceAtLeast(0L)
-        exoPlayer.seekTo(target)
+        player.seekTo(target)
         _uiState.update {
             it.copy(
                 currentPositionMs = target,
@@ -358,10 +457,11 @@ class PlayerViewModel(
     }
 
     fun forward10s() {
-        val current = exoPlayer.currentPosition.coerceAtLeast(0L)
-        val dur = exoPlayer.duration.coerceAtLeast(0L)
+        val player = currentPlayer ?: return
+        val current = player.currentPosition.coerceAtLeast(0L)
+        val dur = player.duration.coerceAtLeast(0L)
         val target = (current + 10000L).coerceAtMost(if (dur > 0) dur else Long.MAX_VALUE)
-        exoPlayer.seekTo(target)
+        player.seekTo(target)
         _uiState.update {
             it.copy(
                 currentPositionMs = target,
@@ -373,7 +473,7 @@ class PlayerViewModel(
     }
 
     fun setPlaybackSpeed(speed: Float) {
-        exoPlayer.playbackParameters = PlaybackParameters(speed)
+        currentPlayer?.playbackParameters = PlaybackParameters(speed)
         _uiState.update { it.copy(playbackSpeed = speed) }
         resetAutoHideTimer()
     }
@@ -439,7 +539,9 @@ class PlayerViewModel(
 
     override fun onCleared() {
         saveWatchProgress()
-        exoPlayer.release()
+        stopTracking()
+        _exoPlayer.value?.release()
+        _exoPlayer.value = null
         super.onCleared()
     }
 

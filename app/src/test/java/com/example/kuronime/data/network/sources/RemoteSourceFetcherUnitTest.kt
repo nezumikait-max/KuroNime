@@ -92,5 +92,29 @@ class RemoteSourceFetcherUnitTest {
         assertEquals("TestAgent", convertedBack.headers["User-Agent"])
         assertNotNull(convertedBack.selectors)
         assertEquals("data-number", convertedBack.selectors?.episodeNumberAttr)
+        assertTrue(convertedBack.useWebViewSniffer)
+    }
+
+    @Test
+    fun testProviderConfigTopLevelSearchPathAndWebViewSnifferFlag() {
+        val sampleJson = """
+            {
+              "version": 2,
+              "sources": [
+                {
+                  "id": "custom",
+                  "name": "Custom Source",
+                  "baseUrl": "https://custom.example",
+                  "searchPath": "/search?q={query}",
+                  "useWebViewSniffer": false
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = json.decodeFromString<ProviderSourceList>(sampleJson)
+        val provider = parsed.sources.first()
+        assertEquals("/search?q={query}", provider.effectiveSearchPath())
+        assertEquals(false, provider.useWebViewSniffer)
     }
 }

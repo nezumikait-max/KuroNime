@@ -1,6 +1,7 @@
 package com.example.kuronime.ui.player
 
 import com.example.kuronime.data.model.ProviderConfig
+import com.example.kuronime.data.model.SniffedStream
 import com.example.kuronime.data.model.VideoSource
 
 data class PlayerUiState(
@@ -14,6 +15,7 @@ data class PlayerUiState(
     val loadingMessage: String = "Extracting video stream...",
     val errorMessage: String? = null,
     val currentVideoSource: VideoSource? = null,
+    val currentSniffedStream: SniffedStream? = null,
     val availableQualities: List<String> = listOf("Auto", "1080p", "720p", "480p", "360p"),
     val selectedQuality: String = "Auto",
     val isPlaying: Boolean = false,

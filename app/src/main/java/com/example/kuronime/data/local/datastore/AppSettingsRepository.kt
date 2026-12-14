@@ -32,8 +32,7 @@ open class AppSettingsRepository(private val context: Context? = null) {
     open val appSettingsFlow: Flow<AppSettings> = context?.dataStore?.data?.map { preferences ->
         AppSettings(
             selectedProviderId = preferences[PreferencesKeys.SELECTED_PROVIDER_ID] ?: "gogoanime",
-            remoteSourcesUrl = preferences[PreferencesKeys.REMOTE_SOURCES_URL]
-                ?: "https://raw.githubusercontent.com/example/kuronime-sources/main/sources.json",
+            remoteSourcesUrl = preferences[PreferencesKeys.REMOTE_SOURCES_URL] ?: "",
             autoPlayNextEpisode = preferences[PreferencesKeys.AUTO_PLAY_NEXT] ?: true,
             preferredQuality = preferences[PreferencesKeys.PREFERRED_QUALITY] ?: "1080p",
             darkMode = preferences[PreferencesKeys.DARK_MODE] ?: true,

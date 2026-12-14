@@ -2,9 +2,12 @@ package com.example.kuronime.data.repository
 
 import com.example.kuronime.data.model.EpisodeInfo
 import com.example.kuronime.data.model.ProviderConfig
+import com.example.kuronime.data.model.SniffedStream
 import com.example.kuronime.data.model.VideoSource
+import com.example.kuronime.data.model.toSniffedStream
 import com.example.kuronime.data.network.sources.SourceScraperEngine
 import com.example.kuronime.data.network.sources.StreamExtractor
+import com.example.kuronime.data.network.sources.WebViewStreamExtractor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -44,12 +47,21 @@ open class EpisodeRepository(
                 }
             }
 
-            val result = withTimeoutOrNull(8_000L) {
+            val result = withTimeoutOrNull(18_000L) {
                 if (provider != null) {
                     val searchResults = scraperEngine.searchAnime(provider, title)
                     if (searchResults.isNotEmpty()) {
                         val targetAnimeUrl = searchResults.first().url
-                        val scrapedEps = scraperEngine.fetchEpisodes(provider, targetAnimeUrl)
+                        var scrapedEps = scraperEngine.fetchEpisodes(provider, targetAnimeUrl)
+
+                        // If raw Jsoup returned 0 episodes and WebView sniffer is enabled, render JS DOM
+                        if (scrapedEps.isEmpty() && provider.useWebViewSniffer && streamExtractor != null) {
+                            val renderedHtml = streamExtractor.renderJsPageHtml(targetAnimeUrl, provider.headers)
+                            if (!renderedHtml.isNullOrBlank()) {
+                                scrapedEps = scraperEngine.parseEpisodes(renderedHtml, provider, targetAnimeUrl)
+                            }
+                        }
+
                         if (scrapedEps.isNotEmpty()) {
                             val epInfos = scrapedEps.map { ep ->
                                 EpisodeInfo(
@@ -122,47 +134,40 @@ open class EpisodeRepository(
         }
     }
 
+    open suspend fun getSniffedStream(
+        provider: ProviderConfig?,
+        episodeIdOrUrl: String
+    ): Result<SniffedStream> = withContext(Dispatchers.IO) {
+        try {
+            if (provider == null) {
+                return@withContext Result.failure(IllegalStateException("No active source provider selected."))
+            }
+
+            if (streamExtractor != null) {
+                return@withContext streamExtractor.extractSniffedStream(provider, episodeIdOrUrl)
+            }
+
+            val jsoupSource = scraperEngine.extractStreamSource(provider, episodeIdOrUrl)
+            if (jsoupSource != null && jsoupSource.url.isNotBlank() && !jsoupSource.isFallback) {
+                val normalizedHeaders = WebViewStreamExtractor.buildCapturedHeaders(
+                    requestHeaders = jsoupSource.headers,
+                    fallbackHeaders = provider.headers,
+                    pageUrl = episodeIdOrUrl,
+                    userAgent = WebViewStreamExtractor.DEFAULT_USER_AGENT
+                )
+                return@withContext Result.success(jsoupSource.toSniffedStream().copy(headers = normalizedHeaders))
+            }
+
+            Result.failure(
+                IllegalStateException("Unable to extract a playable stream from ${provider.name} for $episodeIdOrUrl.")
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     open suspend fun getVideoSource(
         provider: ProviderConfig?,
         episodeIdOrUrl: String
-    ): Result<VideoSource> = withContext(Dispatchers.IO) {
-        try {
-            if (provider != null && streamExtractor != null) {
-                val streamResult = streamExtractor.extractStream(provider, episodeIdOrUrl)
-                if (streamResult.isSuccess) {
-                    val source = streamResult.getOrThrow()
-                    if (!source.isFallback) {
-                        return@withContext streamResult
-                    }
-                }
-            }
-
-            if (provider != null) {
-                val jsoupSource = scraperEngine.extractStreamSource(provider, episodeIdOrUrl)
-                if (jsoupSource != null && jsoupSource.url.isNotBlank() && !jsoupSource.isFallback) {
-                    return@withContext Result.success(jsoupSource)
-                }
-            }
-
-            val fallbackSource = VideoSource(
-                url = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
-                quality = "720p (HLS)",
-                isM3u8 = true,
-                headers = provider?.headers ?: emptyMap(),
-                serverName = provider?.name ?: "Fallback Stream",
-                isFallback = true
-            )
-            Result.success(fallbackSource)
-        } catch (_: Exception) {
-            val fallbackSource = VideoSource(
-                url = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
-                quality = "720p (HLS)",
-                isM3u8 = true,
-                headers = provider?.headers ?: emptyMap(),
-                serverName = "Fallback Stream",
-                isFallback = true
-            )
-            Result.success(fallbackSource)
-        }
-    }
+    ): Result<VideoSource> = getSniffedStream(provider, episodeIdOrUrl).map { it.toVideoSource() }
 }

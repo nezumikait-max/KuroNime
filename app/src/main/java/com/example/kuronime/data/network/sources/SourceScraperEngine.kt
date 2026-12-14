@@ -6,10 +6,16 @@ import com.example.kuronime.data.model.VideoSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.*
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.Headers
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.jsoup.Jsoup
+import java.net.URI
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
@@ -24,9 +30,41 @@ data class ScrapedEpisode(
     val title: String? = null
 )
 
-private data class NetworkResponse(
-    val body: String,
-    val contentType: String?
+data class HttpFetchResult(
+    val url: String,
+    val statusCode: Int,
+    val body: String? = null,
+    val contentType: String? = null,
+    val errorMessage: String? = null,
+    val isCloudflareChallenge: Boolean = false
+) {
+    val isSuccessful: Boolean
+        get() = statusCode in 200..299 && body != null && !isCloudflareChallenge
+}
+
+data class SearchScrapeResult(
+    val requestedUrl: String?,
+    val httpStatus: Int?,
+    val results: List<SearchResult> = emptyList(),
+    val errorMessage: String? = null,
+    val isCloudflareChallenge: Boolean = false
+)
+
+data class EpisodeScrapeResult(
+    val requestedUrl: String?,
+    val httpStatus: Int?,
+    val episodes: List<ScrapedEpisode> = emptyList(),
+    val errorMessage: String? = null,
+    val isCloudflareChallenge: Boolean = false,
+    val usedWebViewFallback: Boolean = false
+)
+
+data class StreamExtractionAttempt(
+    val requestedUrl: String?,
+    val httpStatus: Int?,
+    val sources: List<VideoSource> = emptyList(),
+    val errorMessage: String? = null,
+    val isCloudflareChallenge: Boolean = false
 )
 
 class SourceScraperEngine(
@@ -40,60 +78,137 @@ class SourceScraperEngine(
 
     private val clientWithTimeouts: OkHttpClient by lazy {
         okHttpClient.newBuilder()
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(6, TimeUnit.SECONDS)
-            .writeTimeout(6, TimeUnit.SECONDS)
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
             .build()
     }
 
     suspend fun searchAnime(
         provider: ProviderConfig,
         query: String
-    ): List<SearchResult> = withContext(Dispatchers.IO) {
-        withTimeoutOrNull(7_000L) {
+    ): List<SearchResult> = searchAnimeDetailed(provider, query).results
+
+    suspend fun searchAnimeDetailed(
+        provider: ProviderConfig,
+        query: String
+    ): SearchScrapeResult = withContext(Dispatchers.IO) {
+        withTimeoutOrNull(12_000L) {
             try {
-                val encodedQuery = URLEncoder.encode(query, "UTF-8")
-                val candidateUrls = mutableListOf<String>()
-
-                if (!provider.searchUrl.isNullOrBlank()) {
-                    candidateUrls.add(provider.searchUrl.replace("{query}", encodedQuery))
+                val encodedQuery = URLEncoder.encode(query.trim(), "UTF-8")
+                val candidateUrls = buildSearchCandidateUrls(provider, encodedQuery)
+                if (candidateUrls.isEmpty()) {
+                    return@withTimeoutOrNull SearchScrapeResult(
+                        requestedUrl = null,
+                        httpStatus = null,
+                        errorMessage = "Source '${provider.name}' has no valid baseUrl or searchPath configured."
+                    )
                 }
 
-                val searchPath = provider.selectors?.searchPath
-                if (!searchPath.isNullOrBlank()) {
-                    val pathUrl = if (searchPath.startsWith("http://") || searchPath.startsWith("https://")) {
-                        searchPath.replace("{query}", encodedQuery)
-                    } else {
-                        provider.baseUrl.trimEnd('/') + "/" + searchPath.trimStart('/').replace("{query}", encodedQuery)
-                    }
-                    if (!candidateUrls.contains(pathUrl)) candidateUrls.add(pathUrl)
-                }
-
-                val defaultJsonUrl = provider.baseUrl.trimEnd('/') + "/" + encodedQuery
-                if (!candidateUrls.contains(defaultJsonUrl)) candidateUrls.add(defaultJsonUrl)
-
-                for (mirror in provider.mirrors) {
-                    if (mirror.isNotBlank()) {
-                        val mirrorUrl = mirror.trimEnd('/') + "/" + encodedQuery
-                        if (!candidateUrls.contains(mirrorUrl)) candidateUrls.add(mirrorUrl)
-                    }
-                }
+                var lastAttempt: HttpFetchResult? = null
+                var cloudflareAttempt: HttpFetchResult? = null
 
                 for (url in candidateUrls) {
-                    val resp = fetchResponse(url, provider.headers) ?: continue
-                    if (isJson(resp.body, resp.contentType)) {
-                        val jsonResults = parseJsonSearchResults(resp.body, provider, url)
-                        if (jsonResults.isNotEmpty()) return@withTimeoutOrNull jsonResults
+                    val resp = fetchResponseDetailed(url, provider.headers)
+                    lastAttempt = resp
+                    if (resp.isCloudflareChallenge) {
+                        cloudflareAttempt = resp
+                        continue
+                    }
+                    if (!resp.isSuccessful || resp.body == null) continue
+
+                    val parsedResults = if (isJson(resp.body, resp.contentType)) {
+                        parseJsonSearchResults(resp.body, provider, url)
                     } else {
-                        val htmlResults = parseSearchResults(resp.body, provider, url)
-                        if (htmlResults.isNotEmpty()) return@withTimeoutOrNull htmlResults
+                        parseSearchResults(resp.body, provider, url)
+                    }
+
+                    if (parsedResults.isNotEmpty()) {
+                        return@withTimeoutOrNull SearchScrapeResult(
+                            requestedUrl = url,
+                            httpStatus = resp.statusCode,
+                            results = parsedResults
+                        )
                     }
                 }
-                emptyList()
+
+                val reportAttempt = cloudflareAttempt ?: lastAttempt
+                val errorMsg = when {
+                    cloudflareAttempt != null ->
+                        cloudflareAttempt.errorMessage
+                            ?: "Blocked by Cloudflare challenge (HTTP ${cloudflareAttempt.statusCode}) on ${cloudflareAttempt.url}"
+                    reportAttempt != null && reportAttempt.statusCode !in 200..299 ->
+                        reportAttempt.errorMessage
+                            ?: "HTTP ${reportAttempt.statusCode} when requesting ${reportAttempt.url}"
+                    reportAttempt != null ->
+                        "0 search results matched for \"$query\" on ${reportAttempt.url} (selector: ${provider.selectors?.searchResultItem ?: "default"})."
+                    else ->
+                        "Search failed for \"$query\" on ${provider.name}."
+                }
+
+                SearchScrapeResult(
+                    requestedUrl = reportAttempt?.url ?: candidateUrls.firstOrNull(),
+                    httpStatus = reportAttempt?.statusCode,
+                    results = emptyList(),
+                    errorMessage = errorMsg,
+                    isCloudflareChallenge = cloudflareAttempt != null
+                )
             } catch (e: Exception) {
-                emptyList()
+                SearchScrapeResult(
+                    requestedUrl = null,
+                    httpStatus = null,
+                    results = emptyList(),
+                    errorMessage = e.message ?: "Unexpected search error"
+                )
             }
-        } ?: emptyList()
+        } ?: SearchScrapeResult(
+            requestedUrl = null,
+            httpStatus = null,
+            results = emptyList(),
+            errorMessage = "Search timed out after 12s for ${provider.name}."
+        )
+    }
+
+    private fun buildSearchCandidateUrls(provider: ProviderConfig, encodedQuery: String): List<String> {
+        val candidateUrls = mutableListOf<String>()
+        val searchPath = provider.effectiveSearchPath()
+
+        if (!searchPath.isNullOrBlank()) {
+            val formattedPath = searchPath.replace("{query}", encodedQuery)
+            val resolved = resolveUrl(formattedPath, provider.baseUrl, provider.baseUrl)
+            if (resolved.isNotBlank() && !candidateUrls.contains(resolved)) {
+                candidateUrls.add(resolved)
+            }
+        }
+
+        if (!provider.searchUrl.isNullOrBlank()) {
+            val formatted = provider.searchUrl.replace("{query}", encodedQuery)
+            val resolved = resolveUrl(formatted, provider.baseUrl, provider.baseUrl)
+            if (resolved.isNotBlank() && !candidateUrls.contains(resolved)) {
+                candidateUrls.add(resolved)
+            }
+        }
+
+        if (candidateUrls.isEmpty() && provider.baseUrl.isNotBlank()) {
+            val defaultUrl = resolveUrl(encodedQuery, provider.baseUrl.trimEnd('/') + "/", provider.baseUrl)
+            if (defaultUrl.isNotBlank()) candidateUrls.add(defaultUrl)
+        }
+
+        for (mirror in provider.mirrors) {
+            if (mirror.isBlank()) continue
+            val mirrorUrl = if (!searchPath.isNullOrBlank()) {
+                resolveUrl(searchPath.replace("{query}", encodedQuery), mirror, mirror)
+            } else {
+                resolveUrl(encodedQuery, mirror.trimEnd('/') + "/", mirror)
+            }
+            if (mirrorUrl.isNotBlank() && !candidateUrls.contains(mirrorUrl)) {
+                candidateUrls.add(mirrorUrl)
+            }
+        }
+
+        return candidateUrls
     }
 
     fun parseSearchResults(
@@ -110,29 +225,38 @@ class SourceScraperEngine(
         val urlAttr = selectors?.searchResultUrlAttr ?: "href"
 
         val items = doc.select(itemSelector)
-        val results = mutableListOf<SearchResult>()
+        if (items.isEmpty()) {
+            // Avoid matching random navigation links when a specific selector was configured and returned 0 matches
+            if (!selectors?.searchResultItem.isNullOrBlank()) {
+                return emptyList()
+            }
+        }
 
+        val results = mutableListOf<SearchResult>()
         val elementsToIterate = if (items.isNotEmpty()) items else doc.select("a[href]")
 
         for (item in elementsToIterate) {
-            val titleElem = if (items.isNotEmpty()) item.selectFirst(titleSelector) else item
-            val urlElem = if (items.isNotEmpty()) item.selectFirst(urlSelector) else item
+            val titleElem = if (items.isNotEmpty()) item.selectFirst(titleSelector) ?: item else item
+            val urlElem = if (items.isNotEmpty()) item.selectFirst(urlSelector) ?: item else item
 
-            val title = titleElem?.text()?.takeIf { it.isNotBlank() }
-                ?: titleElem?.attr("title")?.takeIf { it.isNotBlank() }
-                ?: titleElem?.attr("alt")?.takeIf { it.isNotBlank() }
+            val title = titleElem.text().takeIf { it.isNotBlank() }
+                ?: titleElem.attr("title").takeIf { it.isNotBlank() }
+                ?: titleElem.attr("alt").takeIf { it.isNotBlank() }
                 ?: continue
 
-            val rawUrl = if (urlAttr == "absUrl" || urlAttr == "abs:href") {
-                urlElem?.absUrl("href")
-            } else {
-                urlElem?.attr(urlAttr)
-            } ?: continue
+            val rawUrl = when (urlAttr) {
+                "absUrl", "abs:href" -> urlElem.absUrl("href").ifBlank { urlElem.attr("href") }
+                else -> urlElem.attr(urlAttr).ifBlank { urlElem.attr("href") }
+            }
 
-            if (rawUrl.isBlank()) continue
+            if (rawUrl.isBlank() || rawUrl.startsWith("#") || rawUrl.startsWith("javascript:", ignoreCase = true)) {
+                continue
+            }
 
             val fullUrl = resolveUrl(rawUrl, baseUrl, provider.baseUrl)
-            results.add(SearchResult(title = title.trim(), url = fullUrl))
+            if (fullUrl.isNotBlank()) {
+                results.add(SearchResult(title = title.trim(), url = fullUrl))
+            }
         }
 
         return results.distinctBy { it.url }
@@ -158,15 +282,22 @@ class SourceScraperEngine(
                 val fullUrl = buildAnimeUrl(rawIdOrUrl, provider, baseUrl)
                 results.add(SearchResult(title = title.trim(), url = fullUrl))
             }
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+        }
         return results.distinctBy { it.url }
     }
 
     suspend fun fetchEpisodes(
         provider: ProviderConfig,
         animeUrl: String
-    ): List<ScrapedEpisode> = withContext(Dispatchers.IO) {
-        withTimeoutOrNull(7_000L) {
+    ): List<ScrapedEpisode> = fetchEpisodesDetailed(provider, animeUrl).episodes
+
+    suspend fun fetchEpisodesDetailed(
+        provider: ProviderConfig,
+        animeUrl: String,
+        jsHtmlRenderer: (suspend (String, Map<String, String>) -> String?)? = null
+    ): EpisodeScrapeResult = withContext(Dispatchers.IO) {
+        withTimeoutOrNull(18_000L) {
             try {
                 val candidateUrls = mutableListOf<String>()
 
@@ -180,30 +311,93 @@ class SourceScraperEngine(
                         resolveUrl(animeUrl, provider.baseUrl, provider.baseUrl)
                     }
                 }
-                candidateUrls.add(targetUrl)
+                if (targetUrl.isNotBlank()) candidateUrls.add(targetUrl)
 
                 for (mirror in provider.mirrors) {
                     if (mirror.isNotBlank() && !animeUrl.startsWith("http://") && !animeUrl.startsWith("https://")) {
-                        val mirrorUrl = mirror.trimEnd('/') + "/info/" + animeUrl
-                        if (!candidateUrls.contains(mirrorUrl)) candidateUrls.add(mirrorUrl)
+                        val mirrorUrl = resolveUrl(animeUrl, mirror, mirror)
+                        if (mirrorUrl.isNotBlank() && !candidateUrls.contains(mirrorUrl)) {
+                            candidateUrls.add(mirrorUrl)
+                        }
                     }
                 }
 
+                var lastAttempt: HttpFetchResult? = null
+                var cloudflareAttempt: HttpFetchResult? = null
+
                 for (url in candidateUrls) {
-                    val resp = fetchResponse(url, provider.headers) ?: continue
-                    if (isJson(resp.body, resp.contentType)) {
-                        val jsonEpisodes = parseJsonEpisodes(resp.body, provider, url)
-                        if (jsonEpisodes.isNotEmpty()) return@withTimeoutOrNull jsonEpisodes
+                    val resp = fetchResponseDetailed(url, provider.headers)
+                    lastAttempt = resp
+                    if (resp.isCloudflareChallenge) {
+                        cloudflareAttempt = resp
+                        continue
+                    }
+                    if (!resp.isSuccessful || resp.body == null) continue
+
+                    val parsedEpisodes = if (isJson(resp.body, resp.contentType)) {
+                        parseJsonEpisodes(resp.body, provider, url)
                     } else {
-                        val htmlEpisodes = parseEpisodes(resp.body, provider, url)
-                        if (htmlEpisodes.isNotEmpty()) return@withTimeoutOrNull htmlEpisodes
+                        parseEpisodes(resp.body, provider, url)
+                    }
+
+                    if (parsedEpisodes.isNotEmpty()) {
+                        return@withTimeoutOrNull EpisodeScrapeResult(
+                            requestedUrl = url,
+                            httpStatus = resp.statusCode,
+                            episodes = parsedEpisodes
+                        )
                     }
                 }
-                emptyList()
+
+                // If JS-rendered episode list & useWebViewSniffer enabled, try rendering DOM via WebView
+                if (provider.useWebViewSniffer && jsHtmlRenderer != null && targetUrl.startsWith("http")) {
+                    val renderedHtml = jsHtmlRenderer(targetUrl, provider.headers)
+                    if (!renderedHtml.isNullOrBlank()) {
+                        val jsEpisodes = parseEpisodes(renderedHtml, provider, targetUrl)
+                        if (jsEpisodes.isNotEmpty()) {
+                            return@withTimeoutOrNull EpisodeScrapeResult(
+                                requestedUrl = targetUrl,
+                                httpStatus = lastAttempt?.statusCode ?: 200,
+                                episodes = jsEpisodes,
+                                usedWebViewFallback = true
+                            )
+                        }
+                    }
+                }
+
+                val reportAttempt = cloudflareAttempt ?: lastAttempt
+                val errorMsg = when {
+                    cloudflareAttempt != null ->
+                        cloudflareAttempt.errorMessage
+                            ?: "Blocked by Cloudflare challenge (HTTP ${cloudflareAttempt.statusCode}) on ${cloudflareAttempt.url}"
+                    reportAttempt != null && reportAttempt.statusCode !in 200..299 ->
+                        reportAttempt.errorMessage
+                            ?: "HTTP ${reportAttempt.statusCode} fetching episodes from ${reportAttempt.url}"
+                    else ->
+                        "0 episodes matched on ${reportAttempt?.url ?: targetUrl} (selector: ${provider.selectors?.episodeListItem ?: "default"})."
+                }
+
+                EpisodeScrapeResult(
+                    requestedUrl = reportAttempt?.url ?: targetUrl,
+                    httpStatus = reportAttempt?.statusCode,
+                    episodes = emptyList(),
+                    errorMessage = errorMsg,
+                    isCloudflareChallenge = cloudflareAttempt != null
+                )
             } catch (e: Exception) {
-                emptyList()
+                EpisodeScrapeResult(
+                    requestedUrl = animeUrl,
+                    httpStatus = null,
+                    episodes = emptyList(),
+                    errorMessage = e.message ?: "Unexpected error fetching episodes"
+                )
             }
-        } ?: emptyList()
+        } ?: EpisodeScrapeResult(
+            requestedUrl = animeUrl,
+            httpStatus = null,
+            episodes = emptyList(),
+            errorMessage = "Episode fetch timed out after 18s."
+        )
     }
 
     fun parseEpisodes(
@@ -229,10 +423,13 @@ class SourceScraperEngine(
             }
 
             val parsedEpNum = parseEpisodeNumber(rawNumberStr) ?: (index + 1)
-            val rawUrl = item.attr(urlAttr).ifBlank { item.absUrl("href") }
-            if (rawUrl.isBlank()) continue
+            val rawUrl = item.attr(urlAttr).ifBlank { item.attr("href") }.ifBlank { item.absUrl("href") }
+            if (rawUrl.isBlank() || rawUrl.startsWith("#") || rawUrl.startsWith("javascript:", ignoreCase = true)) {
+                continue
+            }
 
             val fullUrl = resolveUrl(rawUrl, baseUrl, provider.baseUrl)
+            if (fullUrl.isBlank()) continue
             val title = item.text().takeIf { it.isNotBlank() } ?: "Episode $parsedEpNum"
 
             episodes.add(
@@ -277,7 +474,8 @@ class SourceScraperEngine(
                     )
                 )
             }
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+        }
         return episodes.sortedBy { it.episodeNumber }.distinctBy { it.episodeNumber }
     }
 
@@ -291,8 +489,13 @@ class SourceScraperEngine(
     suspend fun extractAllStreamSources(
         provider: ProviderConfig,
         episodeUrl: String
-    ): List<VideoSource> = withContext(Dispatchers.IO) {
-        withTimeoutOrNull(8_000L) {
+    ): List<VideoSource> = extractAllStreamSourcesDetailed(provider, episodeUrl).sources
+
+    suspend fun extractAllStreamSourcesDetailed(
+        provider: ProviderConfig,
+        episodeUrl: String
+    ): StreamExtractionAttempt = withContext(Dispatchers.IO) {
+        withTimeoutOrNull(10_000L) {
             try {
                 val candidateUrls = mutableListOf<String>()
 
@@ -303,7 +506,7 @@ class SourceScraperEngine(
                     if (!template.isNullOrBlank()) {
                         val formatted = template.replace("{episodeId}", URLEncoder.encode(episodeUrl, "UTF-8"))
                             .replace("{id}", URLEncoder.encode(episodeUrl, "UTF-8"))
-                        candidateUrls.add(formatted)
+                        candidateUrls.add(resolveUrl(formatted, provider.baseUrl, provider.baseUrl))
                     } else {
                         candidateUrls.add(resolveUrl(episodeUrl, provider.baseUrl, provider.baseUrl))
                     }
@@ -311,58 +514,95 @@ class SourceScraperEngine(
 
                 for (mirror in provider.mirrors) {
                     if (mirror.isNotBlank() && !episodeUrl.startsWith("http://") && !episodeUrl.startsWith("https://")) {
-                        val mirrorStreamUrl = mirror.trimEnd('/') + "/watch/" + episodeUrl
-                        if (!candidateUrls.contains(mirrorStreamUrl)) candidateUrls.add(mirrorStreamUrl)
+                        val mirrorStreamUrl = resolveUrl(episodeUrl, mirror, mirror)
+                        if (mirrorStreamUrl.isNotBlank() && !candidateUrls.contains(mirrorStreamUrl)) {
+                            candidateUrls.add(mirrorStreamUrl)
+                        }
                     }
                 }
 
                 val extractedSources = mutableListOf<VideoSource>()
+                var lastAttempt: HttpFetchResult? = null
+                var cloudflareAttempt: HttpFetchResult? = null
 
                 for (targetUrl in candidateUrls) {
-                    val response = fetchResponse(targetUrl, provider.headers) ?: continue
+                    val response = fetchResponseDetailed(targetUrl, provider.headers)
+                    lastAttempt = response
+                    if (response.isCloudflareChallenge) {
+                        cloudflareAttempt = response
+                        continue
+                    }
+                    if (!response.isSuccessful || response.body == null) continue
+
                     val responseText = response.body
                     val contentType = response.contentType
 
                     if (isJson(responseText, contentType)) {
                         val jsonSources = parseJsonStreamSources(responseText, provider, targetUrl)
-                        for (src in jsonSources) {
-                            if (src.url.contains(".m3u8", ignoreCase = true) || src.url.contains(".mp4", ignoreCase = true)) {
-                                extractedSources.add(src)
-                            } else if (src.url.startsWith("http://") || src.url.startsWith("https://")) {
-                                val embedVideoSource = extractFromEmbedUrl(src.url, provider)
-                                if (embedVideoSource != null) {
-                                    extractedSources.add(embedVideoSource)
-                                } else {
-                                    extractedSources.add(src)
-                                }
-                            }
+                        if (jsonSources.isNotEmpty()) {
+                            extractedSources.addAll(jsonSources)
+                            break
                         }
                     } else {
                         val htmlSource = parseStreamSource(responseText, provider, targetUrl)
                         if (htmlSource != null) {
-                            if (htmlSource.url.contains(".m3u8", ignoreCase = true) || htmlSource.url.contains(".mp4", ignoreCase = true)) {
+                            val isDirectStream = WebViewStreamExtractor.isPlayableMediaUrl(htmlSource.url)
+                            if (isDirectStream) {
                                 extractedSources.add(htmlSource)
-                            } else if (htmlSource.url.startsWith("http://") || htmlSource.url.startsWith("https://")) {
-                                val embedVideoSource = extractFromEmbedUrl(htmlSource.url, provider)
-                                if (embedVideoSource != null) {
-                                    extractedSources.add(embedVideoSource)
+                                break
+                            } else {
+                                // Try resolving embedded iframe page via fast HTTP/Jsoup first
+                                val deepExtracted = extractFromEmbedUrl(htmlSource.url, provider, targetUrl)
+                                if (deepExtracted != null) {
+                                    extractedSources.add(deepExtracted)
+                                    break
                                 } else {
+                                    // Keep the iframe URL so WebView sniffer can load it directly
                                     extractedSources.add(htmlSource)
+                                    break
                                 }
                             }
                         }
                     }
-
-                    if (extractedSources.any { !it.isFallback && (it.url.contains(".m3u8", ignoreCase = true) || it.url.contains(".mp4", ignoreCase = true)) }) {
-                        break
-                    }
                 }
 
-                extractedSources.distinctBy { it.url }
-            } catch (_: Exception) {
-                emptyList()
+                val reportAttempt = cloudflareAttempt ?: lastAttempt
+                val errorMsg = if (extractedSources.isEmpty()) {
+                    when {
+                        cloudflareAttempt != null ->
+                            cloudflareAttempt.errorMessage
+                                ?: "Blocked by Cloudflare challenge (HTTP ${cloudflareAttempt.statusCode}) on ${cloudflareAttempt.url}"
+                        reportAttempt != null && reportAttempt.statusCode !in 200..299 ->
+                            reportAttempt.errorMessage
+                                ?: "HTTP ${reportAttempt.statusCode} requesting ${reportAttempt.url}"
+                        else ->
+                            "No direct stream or video iframe found in static HTML on ${reportAttempt?.url ?: candidateUrls.firstOrNull()}."
+                    }
+                } else {
+                    null
+                }
+
+                StreamExtractionAttempt(
+                    requestedUrl = reportAttempt?.url ?: candidateUrls.firstOrNull(),
+                    httpStatus = reportAttempt?.statusCode,
+                    sources = extractedSources,
+                    errorMessage = errorMsg,
+                    isCloudflareChallenge = cloudflareAttempt != null
+                )
+            } catch (e: Exception) {
+                StreamExtractionAttempt(
+                    requestedUrl = episodeUrl,
+                    httpStatus = null,
+                    sources = emptyList(),
+                    errorMessage = e.message ?: "Error extracting stream sources"
+                )
             }
-        } ?: emptyList()
+        } ?: StreamExtractionAttempt(
+            requestedUrl = episodeUrl,
+            httpStatus = null,
+            sources = emptyList(),
+            errorMessage = "Static stream extraction timed out after 10s."
+        )
     }
 
     fun parseStreamSource(
@@ -372,6 +612,7 @@ class SourceScraperEngine(
     ): VideoSource? {
         val doc = Jsoup.parse(html, baseUrl)
         val selectors = provider.selectors
+        val subtitles = extractSubtitlesFromHtml(doc, html, baseUrl, provider.baseUrl)
 
         val videoSource = doc.select("video source[src], video[src], video source[data-src], video[data-src]").firstOrNull()
         val videoUrl = videoSource?.let {
@@ -379,11 +620,14 @@ class SourceScraperEngine(
         }
         if (!videoUrl.isNullOrBlank()) {
             val fullVideoUrl = cleanAndResolveUrl(videoUrl, baseUrl, provider.baseUrl)
-            return VideoSource(
-                url = fullVideoUrl,
-                isM3u8 = fullVideoUrl.contains(".m3u8", ignoreCase = true),
-                headers = provider.headers
-            )
+            if (fullVideoUrl.isNotBlank()) {
+                return VideoSource(
+                    url = fullVideoUrl,
+                    isM3u8 = fullVideoUrl.contains(".m3u8", ignoreCase = true),
+                    headers = provider.headers,
+                    subtitles = subtitles
+                )
+            }
         }
 
         val dataAttrElems = doc.select("[data-src*=.m3u8], [data-src*=.mp4], [data-url*=.m3u8], [data-url*=.mp4], [data-file*=.m3u8], [data-file*=.mp4], [data-stream*=.m3u8], [data-stream*=.mp4]")
@@ -395,11 +639,14 @@ class SourceScraperEngine(
                 .ifBlank { elem.attr("data-video") }
             if (rawUrl.isNotBlank()) {
                 val fullUrl = cleanAndResolveUrl(rawUrl, baseUrl, provider.baseUrl)
-                return VideoSource(
-                    url = fullUrl,
-                    isM3u8 = fullUrl.contains(".m3u8", ignoreCase = true),
-                    headers = provider.headers
-                )
+                if (WebViewStreamExtractor.isPlayableMediaUrl(fullUrl)) {
+                    return VideoSource(
+                        url = fullUrl,
+                        isM3u8 = fullUrl.contains(".m3u8", ignoreCase = true),
+                        headers = provider.headers,
+                        subtitles = subtitles
+                    )
+                }
             }
         }
 
@@ -407,43 +654,85 @@ class SourceScraperEngine(
         val scriptElements = doc.select("script")
         for (script in scriptElements) {
             val scriptData = script.data()
-            val match = streamRegex.find(scriptData)
-            if (match != null) {
+            for (match in streamRegex.findAll(scriptData)) {
                 val matchedUrl = cleanAndResolveUrl(match.groupValues[1], baseUrl, provider.baseUrl)
+                if (WebViewStreamExtractor.isPlayableMediaUrl(matchedUrl)) {
+                    return VideoSource(
+                        url = matchedUrl,
+                        isM3u8 = matchedUrl.contains(".m3u8", ignoreCase = true),
+                        headers = provider.headers,
+                        subtitles = subtitles
+                    )
+                }
+            }
+        }
+
+        for (htmlMatch in streamRegex.findAll(html)) {
+            val matchedUrl = cleanAndResolveUrl(htmlMatch.groupValues[1], baseUrl, provider.baseUrl)
+            if (WebViewStreamExtractor.isPlayableMediaUrl(matchedUrl)) {
                 return VideoSource(
                     url = matchedUrl,
                     isM3u8 = matchedUrl.contains(".m3u8", ignoreCase = true),
-                    headers = provider.headers
+                    headers = provider.headers,
+                    subtitles = subtitles
                 )
             }
         }
 
-        val htmlMatch = streamRegex.find(html)
-        if (htmlMatch != null) {
-            val matchedUrl = cleanAndResolveUrl(htmlMatch.groupValues[1], baseUrl, provider.baseUrl)
-            return VideoSource(
-                url = matchedUrl,
-                isM3u8 = matchedUrl.contains(".m3u8", ignoreCase = true),
-                headers = provider.headers
-            )
-        }
-
         val iframeSelector = selectors?.videoIframeOrSource ?: "iframe, #player iframe, .play-video iframe, iframe[data-src]"
-        val iframeElem = doc.select(iframeSelector).firstOrNull()
-        val iframeSrc = iframeElem?.let {
-            it.attr("src").ifBlank { it.attr("data-src") }.ifBlank { it.absUrl("src") }
-        }
-        if (!iframeSrc.isNullOrBlank()) {
-            val fullIframeUrl = cleanAndResolveUrl(iframeSrc, baseUrl, provider.baseUrl)
-            return VideoSource(
-                url = fullIframeUrl,
-                isM3u8 = fullIframeUrl.contains(".m3u8", ignoreCase = true),
-                headers = provider.headers,
-                serverName = "Iframe Embed"
-            )
+        val iframeElems = doc.select(iframeSelector)
+        for (iframeElem in iframeElems) {
+            val iframeSrc = iframeElem.attr("src")
+                .ifBlank { iframeElem.attr("data-src") }
+                .ifBlank { iframeElem.attr("data-video") }
+                .ifBlank { iframeElem.absUrl("src") }
+            if (iframeSrc.isNotBlank() && !iframeSrc.startsWith("about:", ignoreCase = true)) {
+                val fullIframeUrl = cleanAndResolveUrl(iframeSrc, baseUrl, provider.baseUrl)
+                if (fullIframeUrl.isNotBlank() && !WebViewStreamExtractor.isAdOrTrackerUrl(fullIframeUrl)) {
+                    return VideoSource(
+                        url = fullIframeUrl,
+                        isM3u8 = fullIframeUrl.contains(".m3u8", ignoreCase = true),
+                        headers = provider.headers,
+                        serverName = "Iframe Embed",
+                        subtitles = subtitles
+                    )
+                }
+            }
         }
 
         return null
+    }
+
+    private fun extractSubtitlesFromHtml(
+        doc: org.jsoup.nodes.Document,
+        rawHtml: String,
+        baseUrl: String,
+        providerBaseUrl: String
+    ): List<SubtitleTrack> {
+        val tracks = mutableListOf<SubtitleTrack>()
+        doc.select("track[src]").forEach { trackElem ->
+            val src = trackElem.attr("src").ifBlank { trackElem.absUrl("src") }
+            if (src.isNotBlank()) {
+                val resolved = cleanAndResolveUrl(src, baseUrl, providerBaseUrl)
+                if (WebViewStreamExtractor.isSubtitleUrl(resolved)) {
+                    tracks.add(
+                        WebViewStreamExtractor.inferSubtitleTrack(
+                            url = resolved,
+                            explicitLang = trackElem.attr("srclang"),
+                            explicitLabel = trackElem.attr("label")
+                        )
+                    )
+                }
+            }
+        }
+        val subtitleRegex = Regex("""(https?:\\?/\\?/[^\s"'<>]+\.(?:vtt|srt)(?:\?[^\s"'<>]*)?)""", RegexOption.IGNORE_CASE)
+        subtitleRegex.findAll(rawHtml).forEach { match ->
+            val resolved = cleanAndResolveUrl(match.groupValues[1], baseUrl, providerBaseUrl)
+            if (WebViewStreamExtractor.isSubtitleUrl(resolved) && tracks.none { it.url.equals(resolved, ignoreCase = true) }) {
+                tracks.add(WebViewStreamExtractor.inferSubtitleTrack(resolved))
+            }
+        }
+        return tracks.distinctBy { it.url.lowercase() }
     }
 
     fun parseJsonStreamSources(
@@ -475,29 +764,27 @@ class SourceScraperEngine(
                         val subUrl = extractStringFromJson(subItem, listOf("url", "file", "src"))
                         val subLang = extractStringFromJson(subItem, listOf("lang", "language", "label")) ?: "English"
                         if (!subUrl.isNullOrBlank()) {
-                            subtitlesList.add(SubtitleTrack(url = subUrl, lang = subLang, label = subLang))
+                            val resolvedSub = cleanAndResolveUrl(subUrl, baseUrl, provider.baseUrl)
+                            subtitlesList.add(SubtitleTrack(url = resolvedSub, lang = subLang, label = subLang))
                         }
                     }
                 }
             }
 
-            val sourcesArray = rootElement["sources"] as? JsonArray
-                ?: rootElement["data"] as? JsonArray
-                ?: findJsonArray(rootElement, listOf("sources", "data", "streams", "links"))
-
+            val sourcesArray = findJsonArray(rootElement, listOf("sources", "links", "data", "streams", "videos", "results"))
             if (sourcesArray != null) {
                 for (item in sourcesArray) {
                     if (item is JsonObject) {
-                        val rawUrl = extractStringFromJson(item, listOf("url", "file", "stream", "link", "m3u8", "src", "download")) ?: continue
-                        val quality = extractStringFromJson(item, listOf("quality", "kw", "label", "resolution")) ?: "auto"
-                        val isM3u8Bool = item["isM3U8"]?.jsonPrimitive?.booleanOrNull ?: rawUrl.contains(".m3u8", ignoreCase = true)
-
-                        val cleanUrl = cleanAndResolveUrl(rawUrl, baseUrl, provider.baseUrl)
+                        val url = extractStringFromJson(item, listOf("url", "file", "src", "link", "stream", "hls")) ?: continue
+                        val quality = extractStringFromJson(item, listOf("quality", "label", "resolution", "name")) ?: "auto"
+                        val isM3u8 = (item["isM3U8"] as? JsonPrimitive)?.content?.toBooleanStrictOrNull()
+                            ?: url.contains(".m3u8", ignoreCase = true)
+                        val cleanUrl = cleanAndResolveUrl(url, baseUrl, provider.baseUrl)
                         sources.add(
                             VideoSource(
                                 url = cleanUrl,
                                 quality = quality,
-                                isM3u8 = isM3u8Bool,
+                                isM3u8 = isM3u8,
                                 headers = extraHeaders,
                                 serverName = provider.name,
                                 subtitles = subtitlesList
@@ -533,28 +820,32 @@ class SourceScraperEngine(
                     )
                 )
             }
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+        }
         return sources
     }
 
     private suspend fun extractFromEmbedUrl(
         embedUrl: String,
-        provider: ProviderConfig
+        provider: ProviderConfig,
+        refererUrl: String = provider.baseUrl
     ): VideoSource? = withContext(Dispatchers.IO) {
-        withTimeoutOrNull(5_000L) {
+        withTimeoutOrNull(6_000L) {
             try {
                 val headers = mutableMapOf<String, String>()
                 headers.putAll(provider.headers)
-                headers["Referer"] = provider.baseUrl
-                val response = fetchResponse(embedUrl, headers) ?: return@withTimeoutOrNull null
+                headers["Referer"] = refererUrl
+                val response = fetchResponseDetailed(embedUrl, headers)
+                if (!response.isSuccessful || response.body == null) return@withTimeoutOrNull null
 
                 if (isJson(response.body, response.contentType)) {
                     val jsonSources = parseJsonStreamSources(response.body, provider, embedUrl)
-                    val direct = jsonSources.firstOrNull { it.url.contains(".m3u8", ignoreCase = true) || it.url.contains(".mp4", ignoreCase = true) }
+                    val direct = jsonSources.firstOrNull { WebViewStreamExtractor.isPlayableMediaUrl(it.url) }
                     if (direct != null) return@withTimeoutOrNull direct
                 }
 
                 val doc = Jsoup.parse(response.body, embedUrl)
+                val subtitles = extractSubtitlesFromHtml(doc, response.body, embedUrl, provider.baseUrl)
 
                 val videoSource = doc.select("video source[src], video[src], video source[data-src], video[data-src]").firstOrNull()
                 val videoUrl = videoSource?.let {
@@ -562,12 +853,15 @@ class SourceScraperEngine(
                 }
                 if (!videoUrl.isNullOrBlank()) {
                     val fullUrl = cleanAndResolveUrl(videoUrl, embedUrl, provider.baseUrl)
-                    return@withTimeoutOrNull VideoSource(
-                        url = fullUrl,
-                        isM3u8 = fullUrl.contains(".m3u8", ignoreCase = true),
-                        headers = headers,
-                        serverName = "${provider.name} (Embed)"
-                    )
+                    if (WebViewStreamExtractor.isPlayableMediaUrl(fullUrl)) {
+                        return@withTimeoutOrNull VideoSource(
+                            url = fullUrl,
+                            isM3u8 = fullUrl.contains(".m3u8", ignoreCase = true),
+                            headers = headers + ("Referer" to embedUrl),
+                            serverName = "${provider.name} (Embed)",
+                            subtitles = subtitles
+                        )
+                    }
                 }
 
                 val dataAttrElems = doc.select("[data-src*=.m3u8], [data-src*=.mp4], [data-url*=.m3u8], [data-url*=.mp4], [data-file*=.m3u8], [data-file*=.mp4]")
@@ -575,25 +869,30 @@ class SourceScraperEngine(
                     val rawUrl = elem.attr("data-src").ifBlank { elem.attr("data-url") }.ifBlank { elem.attr("data-file") }
                     if (rawUrl.isNotBlank()) {
                         val fullUrl = cleanAndResolveUrl(rawUrl, embedUrl, provider.baseUrl)
-                        return@withTimeoutOrNull VideoSource(
-                            url = fullUrl,
-                            isM3u8 = fullUrl.contains(".m3u8", ignoreCase = true),
-                            headers = headers,
-                            serverName = "${provider.name} (Embed)"
-                        )
+                        if (WebViewStreamExtractor.isPlayableMediaUrl(fullUrl)) {
+                            return@withTimeoutOrNull VideoSource(
+                                url = fullUrl,
+                                isM3u8 = fullUrl.contains(".m3u8", ignoreCase = true),
+                                headers = headers + ("Referer" to embedUrl),
+                                serverName = "${provider.name} (Embed)",
+                                subtitles = subtitles
+                            )
+                        }
                     }
                 }
 
                 val streamRegex = Regex("""(https?:\\?/\\?/[^\s"'<>]+\.(?:m3u8|mp4)(?:\?[^\s"'<>]*)?)""", RegexOption.IGNORE_CASE)
-                val htmlMatch = streamRegex.find(response.body)
-                if (htmlMatch != null) {
+                for (htmlMatch in streamRegex.findAll(response.body)) {
                     val matchedUrl = cleanAndResolveUrl(htmlMatch.groupValues[1], embedUrl, provider.baseUrl)
-                    return@withTimeoutOrNull VideoSource(
-                        url = matchedUrl,
-                        isM3u8 = matchedUrl.contains(".m3u8", ignoreCase = true),
-                        headers = headers,
-                        serverName = "${provider.name} (Embed Script)"
-                    )
+                    if (WebViewStreamExtractor.isPlayableMediaUrl(matchedUrl)) {
+                        return@withTimeoutOrNull VideoSource(
+                            url = matchedUrl,
+                            isM3u8 = matchedUrl.contains(".m3u8", ignoreCase = true),
+                            headers = headers + ("Referer" to embedUrl),
+                            serverName = "${provider.name} (Embed Script)",
+                            subtitles = subtitles
+                        )
+                    }
                 }
                 null
             } catch (_: Exception) {
@@ -681,31 +980,128 @@ class SourceScraperEngine(
     }
 
     private fun cleanAndResolveUrl(rawUrl: String, baseUrl: String, providerBaseUrl: String): String {
-        val unescaped = rawUrl.replace("\\/", "/")
+        val unescaped = rawUrl.replace("\\/", "/").trim()
         return resolveUrl(unescaped, baseUrl, providerBaseUrl)
     }
 
-    private fun fetchResponse(url: String, headers: Map<String, String>): NetworkResponse? {
-        val requestBuilder = Request.Builder().url(url)
-        headers.forEach { (k, v) -> requestBuilder.addHeader(k, v) }
+    fun detectCloudflareChallenge(
+        statusCode: Int,
+        headers: Headers? = null,
+        body: String? = null
+    ): Boolean {
+        val cfMitigated = headers?.get("cf-mitigated")
+        if (!cfMitigated.isNullOrBlank() && cfMitigated.contains("challenge", ignoreCase = true)) {
+            return true
+        }
+        val bodySample = body?.take(8_192)?.lowercase().orEmpty()
+        val hasChallengeMarkers =
+            bodySample.contains("just a moment...") ||
+                bodySample.contains("checking your browser") ||
+                bodySample.contains("cf-browser-verification") ||
+                bodySample.contains("challenges.cloudflare.com") ||
+                bodySample.contains("_cf_chl_opt") ||
+                bodySample.contains("attention required! | cloudflare") ||
+                bodySample.contains("enable javascript and cookies to continue")
+
+        if (hasChallengeMarkers) return true
+        val isCfServer = headers?.get("Server")?.contains("cloudflare", ignoreCase = true) == true
+        return isCfServer && (statusCode == 403 || statusCode == 503) && bodySample.contains("cloudflare")
+    }
+
+    private fun fetchResponseDetailed(url: String, headers: Map<String, String>): HttpFetchResult {
+        val requestBuilder = try {
+            Request.Builder().url(url)
+        } catch (e: Exception) {
+            return HttpFetchResult(
+                url = url,
+                statusCode = -1,
+                errorMessage = "Malformed URL '$url': ${e.message}"
+            )
+        }
+
+        if (headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+            requestBuilder.addHeader("User-Agent", WebViewStreamExtractor.DEFAULT_USER_AGENT)
+        }
+        headers.forEach { (k, v) ->
+            if (v.isNotBlank()) requestBuilder.header(k, v)
+        }
+
         return try {
-            val response = clientWithTimeouts.newCall(requestBuilder.build()).execute()
-            if (response.isSuccessful) {
+            clientWithTimeouts.newCall(requestBuilder.build()).execute().use { response ->
+                val status = response.code
                 val contentType = response.header("Content-Type")
                 val body = response.body?.string()
-                if (body != null) NetworkResponse(body, contentType) else null
-            } else null
-        } catch (_: Exception) {
-            null
+                val isCloudflare = detectCloudflareChallenge(status, response.headers, body)
+                when {
+                    isCloudflare -> HttpFetchResult(
+                        url = url,
+                        statusCode = status,
+                        body = body,
+                        contentType = contentType,
+                        isCloudflareChallenge = true,
+                        errorMessage = "Blocked by Cloudflare challenge (HTTP $status) on $url"
+                    )
+                    response.isSuccessful && body != null -> HttpFetchResult(
+                        url = url,
+                        statusCode = status,
+                        body = body,
+                        contentType = contentType
+                    )
+                    else -> HttpFetchResult(
+                        url = url,
+                        statusCode = status,
+                        body = body,
+                        contentType = contentType,
+                        errorMessage = "HTTP $status ${response.message} on $url"
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            HttpFetchResult(
+                url = url,
+                statusCode = -1,
+                errorMessage = "Network error (${e.javaClass.simpleName}): ${e.message ?: "connection failed"} on $url"
+            )
         }
     }
 
-    private fun resolveUrl(url: String, baseUrl: String, providerBaseUrl: String): String {
-        return when {
-            url.startsWith("http://") || url.startsWith("https://") -> url
-            url.startsWith("//") -> "https:$url"
-            url.startsWith("/") -> providerBaseUrl.trimEnd('/') + url
-            else -> baseUrl.trimEnd('/') + "/" + url
+    fun resolveUrl(rawPath: String, baseUrl: String, providerBaseUrl: String = baseUrl): String {
+        val trimmed = rawPath.replace("\\/", "/").trim()
+        if (trimmed.isBlank()) return ""
+        if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            return trimmed
+        }
+
+        val effectiveBase = when {
+            trimmed.startsWith("?") -> baseUrl.ifBlank { providerBaseUrl }
+            trimmed.startsWith("/") && !trimmed.startsWith("//") -> providerBaseUrl.ifBlank { baseUrl }
+            else -> baseUrl.ifBlank { providerBaseUrl }
+        }.trim()
+
+        if (trimmed.startsWith("//")) {
+            val scheme = try {
+                URI(effectiveBase).scheme?.takeIf { it.isNotBlank() } ?: "https"
+            } catch (_: Exception) {
+                "https"
+            }
+            return "$scheme:$trimmed"
+        }
+
+        if (effectiveBase.isBlank()) return trimmed
+
+        return try {
+            URI(effectiveBase).resolve(trimmed).toString()
+        } catch (_: Exception) {
+            try {
+                val safePath = trimmed.replace(" ", "%20")
+                URI(effectiveBase).resolve(safePath).toString()
+            } catch (_: Exception) {
+                when {
+                    trimmed.startsWith("/") -> effectiveBase.trimEnd('/') + trimmed
+                    trimmed.startsWith("?") -> effectiveBase.substringBefore("?") + trimmed
+                    else -> effectiveBase.trimEnd('/') + "/" + trimmed
+                }
+            }
         }
     }
 

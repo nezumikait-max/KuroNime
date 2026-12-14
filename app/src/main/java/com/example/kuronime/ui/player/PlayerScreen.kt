@@ -101,6 +101,7 @@ fun PlayerScreen(
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    val exoPlayer by viewModel.exoPlayerFlow.collectAsState()
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -136,7 +137,7 @@ fun PlayerScreen(
 
     PlayerContent(
         uiState = uiState,
-        exoPlayer = viewModel.exoPlayer,
+        exoPlayer = exoPlayer,
         effectiveFullscreen = effectiveFullscreen,
         onBackClick = onBackClick,
         onTogglePlayPause = viewModel::togglePlayPause,
@@ -221,7 +222,12 @@ fun PlayerContent(
                         }
                     },
                     update = { view ->
-                        view.player = exoPlayer
+                        if (view.player !== exoPlayer) {
+                            view.player = exoPlayer
+                        }
+                    },
+                    onRelease = { view ->
+                        view.player = null
                     },
                     modifier = Modifier.fillMaxSize()
                 )

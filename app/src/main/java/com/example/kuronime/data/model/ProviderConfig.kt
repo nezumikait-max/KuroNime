@@ -22,13 +22,18 @@ data class ProviderConfig(
     val baseUrl: String,
     val enabled: Boolean = true,
     val priority: Int = 1,
+    val searchPath: String? = null,
     val searchUrl: String? = null,
     val episodesUrl: String? = null,
     val streamUrl: String? = null,
+    val useWebViewSniffer: Boolean = true,
     val mirrors: List<String> = emptyList(),
     val headers: Map<String, String> = emptyMap(),
     val selectors: ProviderSelectors? = null
-)
+) {
+    fun effectiveSearchPath(): String? =
+        searchPath?.takeIf { it.isNotBlank() } ?: selectors?.searchPath?.takeIf { it.isNotBlank() }
+}
 
 @Serializable
 data class ProviderSourceList(

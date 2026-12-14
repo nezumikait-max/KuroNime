@@ -22,10 +22,21 @@ class RemoteSourceFetcher(
         coerceInputValues = true
     }
 
+    private fun readBundledAssetJson(): String {
+        val assetCandidates = listOf("sources.json", "default_sources.json")
+        for (fileName in assetCandidates) {
+            try {
+                return context.assets.open(fileName).bufferedReader().use { it.readText() }
+            } catch (_: Exception) {
+            }
+        }
+        throw IOException("Neither assets/sources.json nor assets/default_sources.json was found.")
+    }
+
     suspend fun initializeDefaultSourcesIfEmpty(): List<ProviderConfig> = withContext(Dispatchers.IO) {
         try {
             val existing = providerConfigDao.getEnabledProvidersSync()
-            val assetJson = context.assets.open("sources.json").bufferedReader().use { it.readText() }
+            val assetJson = readBundledAssetJson()
             val parsed = json.decodeFromString<ProviderSourceList>(assetJson)
             val entities = parsed.sources.map { ProviderConfigEntity.fromDomainModel(it) }
 
@@ -57,34 +68,33 @@ class RemoteSourceFetcher(
             }
 
             val request = Request.Builder()
-                .url(remoteUrl)
+                .url(remoteUrl.trim())
                 .build()
 
-            val response = okHttpClient.newCall(request).execute()
-            val responseBody = response.body?.string() ?: throw IOException("Empty response body")
+            okHttpClient.newCall(request).execute().use { response ->
+                val responseBody = response.body?.string() ?: throw IOException("Empty response body")
 
-            if (!response.isSuccessful) {
-                val fallback = initializeDefaultSourcesIfEmpty()
-                return@withContext Result.success(fallback)
+                if (!response.isSuccessful) {
+                    val fallback = initializeDefaultSourcesIfEmpty()
+                    return@withContext if (fallback.isNotEmpty()) {
+                        Result.failure(IOException("Remote sync failed (HTTP ${response.code}). Kept bundled sources."))
+                    } else {
+                        Result.failure(IOException("Remote sync failed with HTTP ${response.code}"))
+                    }
+                }
+
+                val parsed = json.decodeFromString<ProviderSourceList>(responseBody)
+                if (parsed.sources.isEmpty()) {
+                    return@withContext Result.failure(IOException("Remote sources JSON contained 0 source entries."))
+                }
+
+                val entities = parsed.sources.map { ProviderConfigEntity.fromDomainModel(it) }
+                providerConfigDao.insertOrUpdateAll(entities)
+                Result.success(parsed.sources)
             }
-
-            val parsed = json.decodeFromString<ProviderSourceList>(responseBody)
-            if (parsed.sources.isEmpty()) {
-                val fallback = initializeDefaultSourcesIfEmpty()
-                return@withContext Result.success(fallback)
-            }
-
-            val entities = parsed.sources.map { ProviderConfigEntity.fromDomainModel(it) }
-            providerConfigDao.insertOrUpdateAll(entities)
-            Result.success(parsed.sources)
         } catch (e: Exception) {
-            // Network fetch failed -> Fallback to bundled assets/sources.json
-            val fallback = initializeDefaultSourcesIfEmpty()
-            if (fallback.isNotEmpty()) {
-                Result.success(fallback)
-            } else {
-                Result.failure(e)
-            }
+            initializeDefaultSourcesIfEmpty()
+            Result.failure(e)
         }
     }
 }

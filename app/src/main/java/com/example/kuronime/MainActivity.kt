@@ -130,7 +130,9 @@ class MainActivity : ComponentActivity() {
                             val settingsViewModel: SettingsViewModel = viewModel(
                                 factory = SettingsViewModel.Factory(
                                     appSettingsRepository = app.appSettingsRepository,
-                                    providerRepository = app.providerRepository
+                                    providerRepository = app.providerRepository,
+                                    scraperEngine = app.scraperEngine,
+                                    streamExtractor = app.streamExtractor
                                 )
                             )
 

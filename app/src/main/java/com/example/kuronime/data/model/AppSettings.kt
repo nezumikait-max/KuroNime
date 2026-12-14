@@ -5,7 +5,7 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class AppSettings(
     val selectedProviderId: String = "gogoanime",
-    val remoteSourcesUrl: String = "https://raw.githubusercontent.com/example/kuronime-sources/main/sources.json",
+    val remoteSourcesUrl: String = "",
     val autoPlayNextEpisode: Boolean = true,
     val preferredQuality: String = "1080p",
     val darkMode: Boolean = true,

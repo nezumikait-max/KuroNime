@@ -16,21 +16,27 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Clear
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.HighQuality
+import androidx.compose.material.icons.rounded.HourglassEmpty
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.VpnKey
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -41,12 +47,14 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -58,7 +66,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.tooling.preview.Preview
@@ -88,6 +98,10 @@ fun SettingsScreen(
         onToggleProviderEnabled = viewModel::toggleProviderEnabled,
         onSyncSources = viewModel::syncSources,
         onDismissSyncMessage = viewModel::dismissSyncMessage,
+        onSelectScraperTestSource = viewModel::selectScraperTestSource,
+        onScraperTestQueryChange = viewModel::updateScraperTestQuery,
+        onRunScraperTest = viewModel::runScraperDiagnosticTest,
+        onClearScraperTestLogs = viewModel::clearScraperTestLogs,
         modifier = modifier
     )
 }
@@ -107,6 +121,10 @@ fun SettingsContent(
     onToggleProviderEnabled: (ProviderConfig) -> Unit,
     onSyncSources: () -> Unit,
     onDismissSyncMessage: () -> Unit,
+    onSelectScraperTestSource: (String) -> Unit = {},
+    onScraperTestQueryChange: (String) -> Unit = {},
+    onRunScraperTest: () -> Unit = {},
+    onClearScraperTestLogs: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Scaffold(
@@ -345,6 +363,16 @@ fun SettingsContent(
                 }
             }
 
+            // Test Scraper Diagnostic Panel
+            TestScraperDiagnosticSection(
+                providers = uiState.providers,
+                testState = uiState.scraperTest,
+                onSelectSource = onSelectScraperTestSource,
+                onQueryChange = onScraperTestQueryChange,
+                onRunTest = onRunScraperTest,
+                onClearLogs = onClearScraperTestLogs
+            )
+
             // Remote Source Sync Section
             SettingsSectionCard(
                 title = "Remote Source Rules Sync",
@@ -412,6 +440,279 @@ fun SettingsContent(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun TestScraperDiagnosticSection(
+    providers: List<ProviderConfig>,
+    testState: ScraperTestState,
+    onSelectSource: (String) -> Unit,
+    onQueryChange: (String) -> Unit,
+    onRunTest: () -> Unit,
+    onClearLogs: () -> Unit
+) {
+    val activeProviders = remember(providers) {
+        val enabled = providers.filter { it.enabled }
+        enabled.ifEmpty { providers }
+    }
+    val selectedProvider = activeProviders.firstOrNull { it.id == testState.selectedSourceId }
+        ?: providers.firstOrNull { it.id == testState.selectedSourceId }
+        ?: activeProviders.firstOrNull()
+
+    var sourceDropdownExpanded by remember { mutableStateOf(false) }
+
+    SettingsSectionCard(
+        title = "Test Scraper",
+        icon = Icons.Rounded.BugReport
+    ) {
+        Text(
+            text = "Run an end-to-end diagnostic check against an active source (Search -> Matches -> Episodes -> Stream Sniffer).",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // Active Source Selector
+        Box(modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = { if (activeProviders.isNotEmpty()) sourceDropdownExpanded = true },
+                enabled = !testState.isRunning && activeProviders.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = selectedProvider?.name ?: "No active sources available",
+                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (selectedProvider != null) {
+                            Text(
+                                text = "${selectedProvider.baseUrl} • WebView: ${if (selectedProvider.useWebViewSniffer) "ON" else "OFF"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = Icons.Rounded.ArrowDropDown,
+                        contentDescription = "Select Source"
+                    )
+                }
+            }
+
+            DropdownMenu(
+                expanded = sourceDropdownExpanded,
+                onDismissRequest = { sourceDropdownExpanded = false }
+            ) {
+                activeProviders.forEach { provider ->
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text(
+                                    text = provider.name,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+                                )
+                                Text(
+                                    text = provider.baseUrl,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        },
+                        onClick = {
+                            onSelectSource(provider.id)
+                            sourceDropdownExpanded = false
+                        }
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Test Query Input
+        OutlinedTextField(
+            value = testState.query,
+            onValueChange = onQueryChange,
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !testState.isRunning,
+            label = { Text("Test Query") },
+            placeholder = { Text("e.g., One Piece") },
+            singleLine = true,
+            trailingIcon = {
+                if (testState.query.isNotEmpty() && !testState.isRunning) {
+                    IconButton(onClick = { onQueryChange("") }) {
+                        Icon(imageVector = Icons.Rounded.Clear, contentDescription = "Clear Query")
+                    }
+                }
+            }
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Button(
+                onClick = onRunTest,
+                enabled = !testState.isRunning && selectedProvider != null && testState.query.isNotBlank(),
+                modifier = Modifier.weight(1f)
+            ) {
+                if (testState.isRunning) {
+                    CircularProgressIndicator(
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Running Diagnostics...")
+                } else {
+                    Icon(imageVector = Icons.Rounded.PlayArrow, contentDescription = null)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Run Test")
+                }
+            }
+
+            if (testState.steps.isNotEmpty() || testState.summaryMessage != null) {
+                TextButton(onClick = onClearLogs) {
+                    Text(if (testState.isRunning) "Stop" else "Clear")
+                }
+            }
+        }
+
+        if (testState.summaryMessage != null) {
+            Spacer(modifier = Modifier.height(10.dp))
+            val isSuccess = testState.summaryMessage.startsWith("Success", ignoreCase = true)
+            Surface(
+                color = if (isSuccess) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = if (isSuccess) Icons.Rounded.CheckCircle else Icons.Rounded.Error,
+                        contentDescription = null,
+                        tint = if (isSuccess) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = testState.summaryMessage,
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (isSuccess) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer
+                    )
+                }
+            }
+        }
+
+        if (testState.steps.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(10.dp),
+                tonalElevation = 2.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                SelectionContainer {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        testState.steps.forEach { step ->
+                            DiagnosticStepRow(step = step)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagnosticStepRow(step: DiagnosticLogStep) {
+    val statusColor = when (step.status) {
+        DiagnosticStepStatus.SUCCESS -> MaterialTheme.colorScheme.primary
+        DiagnosticStepStatus.ERROR -> MaterialTheme.colorScheme.error
+        DiagnosticStepStatus.WARNING -> MaterialTheme.colorScheme.tertiary
+        DiagnosticStepStatus.RUNNING -> MaterialTheme.colorScheme.secondary
+        DiagnosticStepStatus.PENDING -> MaterialTheme.colorScheme.outline
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.Top
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(top = 2.dp)
+                .size(20.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            when (step.status) {
+                DiagnosticStepStatus.RUNNING -> CircularProgressIndicator(
+                    strokeWidth = 2.dp,
+                    color = statusColor,
+                    modifier = Modifier.size(16.dp)
+                )
+                DiagnosticStepStatus.SUCCESS -> Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = "Success",
+                    tint = statusColor,
+                    modifier = Modifier.size(18.dp)
+                )
+                DiagnosticStepStatus.ERROR -> Icon(
+                    imageVector = Icons.Rounded.Error,
+                    contentDescription = "Error",
+                    tint = statusColor,
+                    modifier = Modifier.size(18.dp)
+                )
+                DiagnosticStepStatus.WARNING -> Icon(
+                    imageVector = Icons.Rounded.Warning,
+                    contentDescription = "Warning",
+                    tint = statusColor,
+                    modifier = Modifier.size(18.dp)
+                )
+                DiagnosticStepStatus.PENDING -> Icon(
+                    imageVector = Icons.Rounded.HourglassEmpty,
+                    contentDescription = "Pending",
+                    tint = statusColor,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.width(10.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = "${step.stepNumber}. ${step.title}",
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                color = statusColor
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = step.details,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                color = MaterialTheme.colorScheme.onSurface
+            )
         }
     }
 }
