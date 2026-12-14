@@ -1,0 +1,168 @@
+package com.example.kuronime.data.repository
+
+import com.example.kuronime.data.model.EpisodeInfo
+import com.example.kuronime.data.model.ProviderConfig
+import com.example.kuronime.data.model.VideoSource
+import com.example.kuronime.data.network.sources.SourceScraperEngine
+import com.example.kuronime.data.network.sources.StreamExtractor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.OkHttpClient
+import java.util.concurrent.ConcurrentHashMap
+
+open class EpisodeRepository(
+    private val okHttpClient: OkHttpClient = OkHttpClient(),
+    private val scraperEngine: SourceScraperEngine = SourceScraperEngine(okHttpClient),
+    private val streamExtractor: StreamExtractor? = null
+) {
+    private val episodeCache = ConcurrentHashMap<String, List<EpisodeInfo>>()
+
+    open fun clearEpisodeCache() {
+        episodeCache.clear()
+    }
+
+    open fun invalidateCacheForAnime(title: String, providerId: String?) {
+        val key = "${providerId ?: "default"}:${title.trim().lowercase()}"
+        episodeCache.remove(key)
+    }
+
+    open suspend fun getEpisodesForAnime(
+        title: String,
+        provider: ProviderConfig?,
+        totalEpisodes: Int? = null
+    ): Result<List<EpisodeInfo>> = withContext(Dispatchers.IO) {
+        try {
+            if (title.isBlank()) {
+                return@withContext Result.success(emptyList())
+            }
+
+            val cacheKey = "${provider?.id ?: "default"}:${title.trim().lowercase()}"
+            episodeCache[cacheKey]?.let { cachedList ->
+                if (cachedList.isNotEmpty()) {
+                    return@withContext Result.success(cachedList)
+                }
+            }
+
+            val result = withTimeoutOrNull(8_000L) {
+                if (provider != null) {
+                    val searchResults = scraperEngine.searchAnime(provider, title)
+                    if (searchResults.isNotEmpty()) {
+                        val targetAnimeUrl = searchResults.first().url
+                        val scrapedEps = scraperEngine.fetchEpisodes(provider, targetAnimeUrl)
+                        if (scrapedEps.isNotEmpty()) {
+                            val epInfos = scrapedEps.map { ep ->
+                                EpisodeInfo(
+                                    episodeId = ep.url,
+                                    episodeNumber = ep.episodeNumber,
+                                    title = ep.title ?: "Episode ${ep.episodeNumber}",
+                                    thumbnailUrl = null,
+                                    isFiller = false
+                                )
+                            }
+                            return@withTimeoutOrNull Result.success(epInfos)
+                        }
+                    }
+                }
+                null
+            }
+
+            if (result != null && result.isSuccess) {
+                val scrapedList = result.getOrThrow()
+                if (scrapedList.isNotEmpty()) {
+                    episodeCache[cacheKey] = scrapedList
+                    return@withContext result
+                }
+            }
+
+            val count = totalEpisodes?.coerceAtLeast(1) ?: 12
+            val providerPrefix = provider?.id ?: "gogoanime"
+            val fallbackEpisodes = (1..count).map { ep ->
+                EpisodeInfo(
+                    episodeId = "$providerPrefix-$title-ep-$ep",
+                    episodeNumber = ep,
+                    title = "Episode $ep",
+                    thumbnailUrl = null,
+                    isFiller = false
+                )
+            }
+            episodeCache[cacheKey] = fallbackEpisodes
+            Result.success(fallbackEpisodes)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    open suspend fun searchProviderTitles(
+        query: String,
+        provider: ProviderConfig?
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
+        try {
+            val trimmed = query.trim()
+            if (trimmed.isEmpty()) return@withContext Result.success(emptyList())
+
+            if (provider != null) {
+                val results = scraperEngine.searchAnime(provider, trimmed)
+                if (results.isNotEmpty()) {
+                    return@withContext Result.success(results.map { it.title })
+                }
+            }
+
+            val fallbackMatches = listOf(
+                trimmed,
+                "$trimmed (TV)",
+                "$trimmed (Sub)",
+                "$trimmed (Dub)",
+                "$trimmed Season 1"
+            ).distinct()
+
+            Result.success(fallbackMatches)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    open suspend fun getVideoSource(
+        provider: ProviderConfig?,
+        episodeIdOrUrl: String
+    ): Result<VideoSource> = withContext(Dispatchers.IO) {
+        try {
+            if (provider != null && streamExtractor != null) {
+                val streamResult = streamExtractor.extractStream(provider, episodeIdOrUrl)
+                if (streamResult.isSuccess) {
+                    val source = streamResult.getOrThrow()
+                    if (!source.isFallback) {
+                        return@withContext streamResult
+                    }
+                }
+            }
+
+            if (provider != null) {
+                val jsoupSource = scraperEngine.extractStreamSource(provider, episodeIdOrUrl)
+                if (jsoupSource != null && jsoupSource.url.isNotBlank() && !jsoupSource.isFallback) {
+                    return@withContext Result.success(jsoupSource)
+                }
+            }
+
+            val fallbackSource = VideoSource(
+                url = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+                quality = "720p (HLS)",
+                isM3u8 = true,
+                headers = provider?.headers ?: emptyMap(),
+                serverName = provider?.name ?: "Fallback Stream",
+                isFallback = true
+            )
+            Result.success(fallbackSource)
+        } catch (_: Exception) {
+            val fallbackSource = VideoSource(
+                url = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+                quality = "720p (HLS)",
+                isM3u8 = true,
+                headers = provider?.headers ?: emptyMap(),
+                serverName = "Fallback Stream",
+                isFallback = true
+            )
+            Result.success(fallbackSource)
+        }
+    }
+}

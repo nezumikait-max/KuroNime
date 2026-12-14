@@ -1,0 +1,111 @@
+{
+  "version": 1,
+  "sources": [
+    {
+      "id": "gogoanime",
+      "name": "Gogoanime",
+      "baseUrl": "https://api.consumet.org/anime/gogoanime",
+      "enabled": true,
+      "priority": 1,
+      "searchUrl": "https://api.consumet.org/anime/gogoanime/{query}",
+      "episodesUrl": "https://api.consumet.org/anime/gogoanime/info/{id}",
+      "streamUrl": "https://api.consumet.org/anime/gogoanime/watch/{episodeId}",
+      "mirrors": [
+        "https://api.consumet.org/anime/gogoanime",
+        "https://consumet-api-clone.vercel.app/anime/gogoanime",
+        "https://anitaku.pe"
+      ],
+      "headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://gogoanime.cl/"
+      },
+      "selectors": {
+        "searchPath": "/search.html?keyword={query}",
+        "searchResultItem": "ul.items li, .last_episodes li",
+        "searchResultTitle": "p.name a, a",
+        "searchResultUrl": "p.name a, a",
+        "searchResultUrlAttr": "href",
+        "episodeListItem": "#episode_related li a, .episode-list li a",
+        "episodeNumberAttr": "text",
+        "episodeUrlAttr": "href",
+        "videoIframeOrSource": "div.play-video iframe, iframe, video, source, [data-src*=.m3u8]"
+      }
+    },
+    {
+      "id": "hianime",
+      "name": "HiAnime / Zoro",
+      "baseUrl": "https://api.consumet.org/anime/zoro",
+      "enabled": true,
+      "priority": 2,
+      "searchUrl": "https://api.consumet.org/anime/zoro/{query}",
+      "episodesUrl": "https://api.consumet.org/anime/zoro/info?id={id}",
+      "streamUrl": "https://api.consumet.org/anime/zoro/watch?episodeId={episodeId}",
+      "mirrors": [
+        "https://api.consumet.org/anime/zoro",
+        "https://consumet-api-clone.vercel.app/anime/zoro",
+        "https://hianime.to"
+      ],
+      "headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://hianime.to/"
+      },
+      "selectors": {
+        "searchPath": "/search?keyword={query}",
+        "searchResultItem": ".film_list-main .flw-item, .search-result .flw-item",
+        "searchResultTitle": ".film-name a",
+        "searchResultUrl": ".film-name a",
+        "searchResultUrlAttr": "href",
+        "episodeListItem": ".detail-infor-content .ep-item, .ss-list a",
+        "episodeNumberAttr": "data-number",
+        "episodeUrlAttr": "href",
+        "videoIframeOrSource": "#iframe-embed, iframe, video, source, [data-src*=.m3u8]"
+      }
+    },
+    {
+      "id": "animepahe",
+      "name": "AnimePahe",
+      "baseUrl": "https://animepahe.ru",
+      "enabled": true,
+      "priority": 3,
+      "searchUrl": "https://animepahe.ru/api?m=search&q={query}",
+      "episodesUrl": "https://animepahe.ru/api?m=release&id={id}",
+      "streamUrl": "https://animepahe.ru/api?m=links&id={id}",
+      "mirrors": [
+        "https://animepahe.ru",
+        "https://animepahe.org"
+      ],
+      "headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://animepahe.ru/"
+      },
+      "selectors": {
+        "searchPath": "/api?m=search&q={query}",
+        "searchResultItem": ".play-content, .episode-list a",
+        "searchResultTitle": ".title, a",
+        "searchResultUrl": "a",
+        "searchResultUrlAttr": "href",
+        "episodeListItem": ".episode-list a, .main a",
+        "episodeNumberAttr": "text",
+        "episodeUrlAttr": "href",
+        "videoIframeOrSource": "iframe, #player, video, source, [data-src*=.m3u8]"
+      }
+    },
+    {
+      "id": "animefox",
+      "name": "AnimeFox",
+      "baseUrl": "https://api.consumet.org/anime/animefox",
+      "enabled": true,
+      "priority": 4,
+      "searchUrl": "https://api.consumet.org/anime/animefox/{query}",
+      "episodesUrl": "https://api.consumet.org/anime/animefox/info?id={id}",
+      "streamUrl": "https://api.consumet.org/anime/animefox/watch?episodeId={episodeId}",
+      "mirrors": [
+        "https://api.consumet.org/anime/animefox",
+        "https://consumet-api-clone.vercel.app/anime/animefox"
+      ],
+      "headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+      }
+    }
+  ]
+}
